@@ -109,9 +109,11 @@ void UsageFault_Handler(void)
   * @param  None
   * @retval None
   */
+#ifndef APP_USE_FREERTOS   /* FreeRTOS 接管 SVC，避免重复定义 */
 void SVC_Handler(void)
 {
 }
+#endif
 
 /**
   * @brief  This function handles Debug Monitor exception.
@@ -127,19 +129,23 @@ void DebugMon_Handler(void)
   * @param  None
   * @retval None
   */
+#ifndef APP_USE_FREERTOS   /* FreeRTOS 接管 PendSV，避免重复定义 */
 void PendSV_Handler(void)
 {
 }
+#endif
 
 /**
   * @brief  This function handles SysTick Handler.
   * @param  None
   * @retval None
   */
+#ifndef APP_USE_FREERTOS   /* FreeRTOS 接管 SysTick，避免重复定义 */
 void SysTick_Handler(void)
 {
 
 }
+#endif
 
 
 /******************************************************************************/

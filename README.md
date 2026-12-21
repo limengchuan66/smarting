@@ -1,15 +1,16 @@
-# 指南者 STM32F103VET6 · FreeRTOS 6 任务 + LCD 触摸屏
+# 指南者 STM32F103VET6 · FreeRTOS 7 任务 + LCD 触摸屏 + 计步器
 
 野火“指南者”开发板（STM32F103VET6）综合实训：Keil5 + ARMCC V5 + 标准库 V3.5.0 + FreeRTOS V10.5.1，不用 TIM1~TIM8。
 
 ## 一、功能
 
-- **6 个 FreeRTOS 任务**：CTRL(4) / UART(3) / KEY(3) / LED(2) / DHT11(2) / LCD(2)
-- **串口命令**（115200 8N1）：`1`=LED全亮 `2`=LED全灭 `3`=蜂鸣器响 `4`=蜂鸣器停 `0`=全停，其他字符原样回显
-- **物理按键**：K1 翻转 LED，K2 翻转蜂鸣器
+- **7 个 FreeRTOS 任务**：CTRL(4) / UART(3) / KEY(3) / LED(2) / DHT11(2) / STEP(2) / LCD(2)
+- **串口命令**（115200 8N1）：`1`=LED全亮 `2`=LED全灭 `3`=蜂鸣器响 `4`=蜂鸣器停 `0`=全停，`5`=步数+1 `6`=步数清零，其他字符原样回显
+- **物理按键**：K1 翻转 LED 并记一步，K2 翻转蜂鸣器
 - **温湿度**：DHT11（PE6）每 2 秒读一次，串口上报 `HUM:xx%RH TEMP:xxC`，同时给屏幕
-- **LCD 仪表盘**：ILI9341 卡片式界面（ENV MONITOR 标题 + HUM/TEMP 大数字 + 底部 TP 坐标 + 两个触摸按键）
-- **触摸屏**：左键 LED 翻转、右键 BEEP 翻转，走和物理按键相同的命令队列，按下反色高亮
+- **计步器**：累计步数由 Task_STEP 维护，LCD 步数卡片显示 6 位数字，串口每次记步回显 `[STEP] n`；无需额外硬件（板上无加速度传感器，靠按键/触摸/串口手动计步）
+- **LCD 仪表盘**：ILI9341 卡片式界面（ENV MONITOR 标题 + HUM/TEMP 大数字 + STEPS 步数 + 底部 TP 坐标 + 三个触摸按键）
+- **触摸屏**：左键 LED 翻转、中键 BEEP 翻转、右键 STEP+ 记一步，走和物理按键相同的命令队列，按下反色高亮
 
 ## 二、接线（依据指南者原理图）
 
@@ -39,7 +40,8 @@
 
 - Keil 工程：`Project\RVMDK（uv4）\iSO-STM32.uvprojx`，已开启 HEX 输出，分组 STARTUP/CMSIS/FWLB/FreeRTOS/LCD/Touch/USER。
 - **命令行构建**（UV4 命令行需管理员权限，可绕过）：用 armcc 逐文件编译后 armlink + fromelf，见工作日志。
-- 固件输出：`Firmware\Hex_ZH.hex`（与 `Output\Hex_ZH.hex` 同一份）。
+- 固件输出：`Firmware\Hex_ZH.hex`（温湿度 6 任务版）、`Firmware\Hex_ZH_step.hex`（计步器 7 任务版，与 `Output\Hex_ZH_step.hex` 同一份，68533 字节）。
+- 命令行构建脚本：`build_step_fw.py`（调 D:\Keil_v5\ARM\ARMCC\bin 下 armcc/armasm/armlink/fromelf，产物在 `build_step_obj\`）。
 - 烧录：mcuisp / FlyMcu 选该 hex，115200，DTR 低复位 / RTS 高进 BootLoader，校验 + 编程后执行。
 
 ## 五、待验证（烧录后）

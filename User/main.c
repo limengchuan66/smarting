@@ -1,16 +1,20 @@
 /*
  * 野火“指南者” STM32F103VET6 —— FreeRTOS V10.5.1 多任务版（LCD + 触摸）
  *
- * 6 个子任务：
+ * 7 个子任务：
  *   Task_CTRL(4)  : 命令队列统一执行 LED/蜂鸣器动作（唯一操作硬件的任务）
- *   Task_UART(3)  : 串口收发、命令 1/2/3/4/0
+ *   Task_UART(3)  : 串口收发、命令 1/2/3/4/0/5/6
  *   Task_KEY(3)   : 扫 K1/K2（EXTI 中断发事件，任务转成命令）
  *   Task_LED(2)   : 500ms 自动红绿蓝循环（vTaskDelayUntil 精准）
  *   Task_DHT11(2) : 每 2 秒读温湿度，串口上报 + 存共享变量
+ *   Task_STEP(2)  : 计步器——接收计步/清零命令，维护累计步数
  *   Task_LCD(2)   : 调 bsp_lcd_ui 刷新仪表盘 + 触摸按键
  *
  * 统一命令队列 g_cmdQueue：物理按键 / 串口 / 屏幕触摸都走同一条路径，
  * 由 Task_CTRL 独占操作 LED 与蜂鸣器，避免多任务抢硬件。
+ *
+ * 计步器：K1 键 / STEP+ 触摸键 / 串口 '5' 各记一步，'6' 清零；
+ *         步数由 g_stepMutex 保护，供 LCD 任务刷新显示。
  *
  * 共享数据：DHT11 温湿度经 g_dataMutex 保护，供 LCD 任务读取。
  * SysTick / PendSV / SVC 由 FreeRTOS 内核接管；定时一律用 vTaskDelayUntil。
@@ -108,9 +112,11 @@ static void Delay_us(uint32_t us)
 #define CMD_BEEP_ON         3   /* 串口 '3'：蜂鸣器响 */
 #define CMD_BEEP_OFF        4   /* 串口 '4'：蜂鸣器停 */
 #define CMD_ALL_STOP        0   /* 串口 '0'：全停 */
-#define CMD_KEY1_TOGGLE    10   /* K1 / 左触摸键：翻转 LED */
-#define CMD_KEY2_TOGGLE    11   /* K2 / 右触摸键：翻转蜂鸣器 */
+#define CMD_KEY1_TOGGLE    10   /* K1 / LED 触摸键：翻转 LED */
+#define CMD_KEY2_TOGGLE    11   /* K2 / BEEP 触摸键：翻转蜂鸣器 */
 #define CMD_TRAFFIC_RESUME 12   /* 恢复自动红绿灯 */
+#define CMD_STEP_ADD       13   /* 串口 '5' / STEP+ 触摸键 / K1：步数 +1 */
+#define CMD_STEP_RESET     14   /* 串口 '6'：步数清零 */
 
 /* ---------- 共享状态 ---------- */
 typedef struct {
@@ -122,13 +128,16 @@ static DHT_Data_t s_dht = {0, 0, 0, 0, 0};
 static volatile uint8_t s_traffic_en = 1;   /* 1=自动红绿灯，0=手动接管 */
 static volatile uint8_t s_led_on     = 0;
 static volatile uint8_t s_beep_on    = 0;
+static volatile uint32_t s_steps     = 0;   /* 累计步数（计步器） */
 
 /* ---------- FreeRTOS 对象 ---------- */
-static QueueHandle_t  g_cmdQueue;      /* 统一命令队列 */
+static QueueHandle_t  g_cmdQueue;      /* 统一命令队列（LED/蜂鸣器） */
+static QueueHandle_t  g_stepQueue;     /* 计步命令队列（+1 / 清零） */
 static QueueHandle_t  qKeyEvt;         /* 按键事件队列（ISR -> Task_KEY） */
 static QueueHandle_t  qUartByte;       /* 串口字节队列（ISR -> Task_UART） */
 static SemaphoreHandle_t xPrintMutex;  /* 串口发送互斥锁 */
 static SemaphoreHandle_t g_dataMutex;  /* DHT 数据互斥锁 */
+static SemaphoreHandle_t g_stepMutex;  /* 步数互斥锁（Task_STEP 写 / LCD 读） */
 
 /* ---------- GPIO ---------- */
 static void GPIO_Configuration(void)
@@ -399,6 +408,8 @@ static void Task_UART(void *arg)
                 case '3': cmd = CMD_BEEP_ON;  xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] Beep ON\r\n");    break;
                 case '4': cmd = CMD_BEEP_OFF; xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] Beep OFF\r\n");   break;
                 case '0': cmd = CMD_ALL_STOP; xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] ALL STOP\r\n");   break;
+                case '5': cmd = CMD_STEP_ADD;   xQueueSend(g_stepQueue, &cmd, 0); break;
+                case '6': cmd = CMD_STEP_RESET; xQueueSend(g_stepQueue, &cmd, 0); break;
                 default:
                     snprintf(line, sizeof(line), "\r\n[ECHO] %c\r\n", ch);
                     Uart_Print(line);
@@ -417,7 +428,11 @@ static void Task_KEY(void *arg)
     {
         if (xQueueReceive(qKeyEvt, &evt, portMAX_DELAY) == pdTRUE)
         {
-            if (evt == K1_EVT)      { cmd = CMD_KEY1_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
+            if (evt == K1_EVT)
+            {
+                cmd = CMD_KEY1_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0);   /* 保持原功能：翻转 LED */
+                cmd = CMD_STEP_ADD;    xQueueSend(g_stepQueue, &cmd, 0);  /* 同时记一步 */
+            }
             else if (evt == K2_EVT) { cmd = CMD_KEY2_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
         }
     }
@@ -441,6 +456,32 @@ static void Task_LED(void *arg)
             phase++;
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
+    }
+}
+
+/* ---------- 任务 5b：计步器（步数 +1 / 清零） ---------- */
+static void Task_STEP(void *arg)
+{
+    uint8_t cmd;
+    char line[48];
+    (void)arg;
+    while (1)
+    {
+        if (xQueueReceive(g_stepQueue, &cmd, portMAX_DELAY) == pdTRUE)
+        {
+            xSemaphoreTake(g_stepMutex, portMAX_DELAY);
+            if (cmd == CMD_STEP_ADD)       s_steps++;
+            else if (cmd == CMD_STEP_RESET) s_steps = 0;
+            xSemaphoreGive(g_stepMutex);
+
+            if (cmd == CMD_STEP_RESET)
+                Uart_Print("\r\n[STEP] Reset to 0\r\n");
+            else
+            {
+                snprintf(line, sizeof(line), "[STEP] %lu\r\n", (unsigned long)s_steps);
+                Uart_Print(line);
+            }
+        }
     }
 }
 
@@ -504,6 +545,11 @@ static void Task_LCD(void *arg)
         }
         xSemaphoreGive(g_dataMutex);
 
+        /* 1b) 局部刷新步数 */
+        xSemaphoreTake(g_stepMutex, portMAX_DELAY);
+        UI_UpdateSteps(s_steps);
+        xSemaphoreGive(g_stepMutex);
+
         /* 2) 触摸检测：按下瞬间发命令并高亮，松开恢复 */
         if (TP_ReadXY(&tx, &ty))
         {
@@ -512,8 +558,10 @@ static void Task_LCD(void *arg)
             if (key != 0 && key != last_key)
             {
                 /* 触摸键与物理键走同一条命令路径 */
-                uint8_t cmd = (key == 1) ? CMD_KEY1_TOGGLE : CMD_KEY2_TOGGLE;
-                xQueueSend(g_cmdQueue, &cmd, 0);
+                uint8_t cmd;
+                if (key == 1)      { cmd = CMD_KEY1_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
+                else if (key == 2) { cmd = CMD_KEY2_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
+                else               { cmd = CMD_STEP_ADD;    xQueueSend(g_stepQueue, &cmd, 0); }
                 UI_DrawKey(key, 1);            /* 反色高亮 */
                 last_key = key;
             }
@@ -533,10 +581,11 @@ static void Task_LCD(void *arg)
 
 /* 复位提示信息 */
 static const char s_reset_msg[] =
-    "\r\n[STM32] FreeRTOS 6 tasks ready.\r\n"
-    "Tasks: CTRL/UART/KEY/LED(500ms)/DHT11(2s)/LCD\r\n"
+    "\r\n[STM32] FreeRTOS 7 tasks ready.\r\n"
+    "Tasks: CTRL/UART/KEY/LED(500ms)/DHT11(2s)/STEP/LCD\r\n"
     "CMD: 1=LED ON  2=LED OFF  3=Beep ON  4=Beep OFF  0=ALL STOP\r\n"
-    "K1=LED toggle  K2=Beep toggle  Touch: left=LED right=BEEP\r\n";
+    "CMD: 5=STEP+1  6=STEP RESET\r\n"
+    "K1=LED toggle+step  K2=Beep toggle  Touch: LED/BEEP/STEP+\r\n";
 
 int main(void)
 {
@@ -551,17 +600,20 @@ int main(void)
 
     /* 创建队列与互斥锁 */
     g_cmdQueue   = xQueueCreate(16, sizeof(uint8_t));
+    g_stepQueue  = xQueueCreate(16, sizeof(uint8_t));
     qKeyEvt      = xQueueCreate(8,  sizeof(uint8_t));
     qUartByte    = xQueueCreate(32, sizeof(uint8_t));
     xPrintMutex  = xSemaphoreCreateMutex();
     g_dataMutex  = xSemaphoreCreateMutex();
+    g_stepMutex  = xSemaphoreCreateMutex();
 
-    /* 创建 6 个子任务（优先级：CTRL 4 > UART/KEY 3 > LED/DHT11/LCD 2） */
+    /* 创建 7 个子任务（优先级：CTRL 4 > UART/KEY 3 > LED/DHT11/STEP/LCD 2） */
     xTaskCreate(Task_CTRL,  "CTRL",  128, NULL, 4, NULL);
     xTaskCreate(Task_UART,  "UART",  256, NULL, 3, NULL);
     xTaskCreate(Task_KEY,   "KEY",   128, NULL, 3, NULL);
     xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
     xTaskCreate(Task_DHT11, "DHT11", 256, NULL, 2, NULL);
+    xTaskCreate(Task_STEP,  "STEP",  128, NULL, 2, NULL);
     xTaskCreate(Task_LCD,   "LCD",   512, NULL, 2, NULL);
 
     vTaskStartScheduler();    /* 启动调度器，不会返回 */
