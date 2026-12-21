@@ -1,23 +1,30 @@
+/*
+ * 野火“指南者” STM32F103VET6 —— FreeRTOS V10.5.1 多任务版（LCD + 触摸）
+ *
+ * 6 个子任务：
+ *   Task_CTRL(4)  : 命令队列统一执行 LED/蜂鸣器动作（唯一操作硬件的任务）
+ *   Task_UART(3)  : 串口收发、命令 1/2/3/4/0
+ *   Task_KEY(3)   : 扫 K1/K2（EXTI 中断发事件，任务转成命令）
+ *   Task_LED(2)   : 500ms 自动红绿蓝循环（vTaskDelayUntil 精准）
+ *   Task_DHT11(2) : 每 2 秒读温湿度，串口上报 + 存共享变量
+ *   Task_LCD(2)   : 调 bsp_lcd_ui 刷新仪表盘 + 触摸按键
+ *
+ * 统一命令队列 g_cmdQueue：物理按键 / 串口 / 屏幕触摸都走同一条路径，
+ * 由 Task_CTRL 独占操作 LED 与蜂鸣器，避免多任务抢硬件。
+ *
+ * 共享数据：DHT11 温湿度经 g_dataMutex 保护，供 LCD 任务读取。
+ * SysTick / PendSV / SVC 由 FreeRTOS 内核接管；定时一律用 vTaskDelayUntil。
+ */
+
 #include "stm32f10x.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
+#include "bsp_lcd.h"
+#include "bsp_lcd_ui.h"
+#include "bsp_touch.h"
 #include <stdio.h>
-
-/*
- * 野火“指南者” STM32F103VET6 —— FreeRTOS V10.5.1 多任务版
- *
- * 功能分组 -> 子任务：
- *   Task_Key     : K1(PA0)/K2(PC13) 按键事件处理（EXTI 中断发队列，任务内执行）
- *   Task_UART    : USART1 命令解析（'1'蜂鸣器响 '2'停 '3'LED亮 '4'LED灭），其余回显
- *   Task_Traffic : 红绿灯精准闪烁 500ms（PB0 红 / PB1 绿，vTaskDelay 精确延时）
- *   Task_DHT     : DHT11(PE6) 温湿度读取，每 2 秒主动上报电脑
- *
- * SysTick / PendSV / SVC 由 FreeRTOS 内核接管（见 FreeRTOSConfig.h 映射）。
- * 所有定时改用 vTaskDelay / vTaskDelayUntil，不再自己写 SysTick_Handler。
- * 中断中只做 xQueueSendFromISR，不在中断里做控制逻辑。
- */
 
 /* ---------- 引脚定义 ---------- */
 #define K1_GPIO_PORT   GPIOA
@@ -38,7 +45,7 @@
 #define K2_EXTI_IRQn   EXTI15_10_IRQn
 #define K2_EVT         2
 
-/* RGB LED：PB0=红 R, PB1=绿 G, PB5=蓝 B，低电平点亮 */
+/* RGB LED：PB0=红 PB1=绿 PB5=蓝，低电平点亮 */
 #define LED_R_PIN      GPIO_Pin_0
 #define LED_G_PIN      GPIO_Pin_1
 #define LED_B_PIN      GPIO_Pin_5
@@ -54,10 +61,8 @@
 #define USART1_TX_PIN   GPIO_Pin_9
 #define USART1_RX_PIN   GPIO_Pin_10
 #define USART1_BAUD     115200
-#define TRAFFIC_MS      500
-#define DHT_REPORT_MS   2000
 
-/* DHT11 温湿度传感器：DATA(OUT) 接 PE6 */
+/* DHT11：DATA(OUT) 接 PE6 */
 #define DHT_GPIO_PORT  GPIOE
 #define DHT_GPIO_PIN   GPIO_Pin_6
 #define DHT_GPIO_CLK   RCC_APB2Periph_GPIOE
@@ -67,6 +72,8 @@
 #define LED_R_OFF()  GPIO_SetBits(LED_GPIO_PORT, LED_R_PIN)
 #define LED_G_ON()   GPIO_ResetBits(LED_GPIO_PORT, LED_G_PIN)
 #define LED_G_OFF()  GPIO_SetBits(LED_GPIO_PORT, LED_G_PIN)
+#define LED_B_ON()   GPIO_ResetBits(LED_GPIO_PORT, LED_B_PIN)
+#define LED_B_OFF()  GPIO_SetBits(LED_GPIO_PORT, LED_B_PIN)
 #define LED_ALL_ON() GPIO_ResetBits(LED_GPIO_PORT, LED_ALL_PINS)
 #define LED_ALL_OFF() GPIO_SetBits(LED_GPIO_PORT, LED_ALL_PINS)
 #define BEEP_ON()    GPIO_SetBits(BEEP_GPIO_PORT, BEEP_GPIO_PIN)
@@ -76,7 +83,7 @@
 #define DHT_DATA_OUT_L() GPIO_ResetBits(DHT_GPIO_PORT, DHT_GPIO_PIN)
 #define DHT_DATA_READ()  GPIO_ReadInputDataBit(DHT_GPIO_PORT, DHT_GPIO_PIN)
 
-/* ---------- DWT 微秒延时（Cortex-M3 内核周期计数器，不占用通用定时器） ---------- */
+/* ---------- DWT 微秒延时（内核周期计数器，不占用通用定时器） ---------- */
 #define DWT_CTRL   (*(volatile uint32_t *)0xE0001000UL)
 #define DWT_CYCCNT (*(volatile uint32_t *)0xE0001004UL)
 #define DEMCR      (*(volatile uint32_t *)0xE000EDFCUL)
@@ -92,21 +99,36 @@ static void Delay_us(uint32_t us)
 {
     uint32_t ticks = us * (SystemCoreClock / 1000000UL);
     uint32_t start = DWT_CYCCNT;
-    while ((DWT_CYCCNT - start) < ticks)
-    {
-    }
+    while ((DWT_CYCCNT - start) < ticks) { }
 }
 
-/* ---------- 任务间共享状态 ---------- */
-static volatile uint8_t s_traffic_en = 1;   /* 1=红绿灯自动闪烁，0=手动接管 */
-static volatile uint8_t s_red_phase  = 1;   /* 1=红灯亮，0=绿灯亮 */
-static volatile uint8_t s_beep_on    = 0;
-static volatile uint8_t s_led_on     = 0;
+/* ---------- 统一命令定义 ---------- */
+#define CMD_ALL_ON          1   /* 串口 '1'：全亮 */
+#define CMD_ALL_OFF         2   /* 串口 '2'：全灭 */
+#define CMD_BEEP_ON         3   /* 串口 '3'：蜂鸣器响 */
+#define CMD_BEEP_OFF        4   /* 串口 '4'：蜂鸣器停 */
+#define CMD_ALL_STOP        0   /* 串口 '0'：全停 */
+#define CMD_KEY1_TOGGLE    10   /* K1 / 左触摸键：翻转 LED */
+#define CMD_KEY2_TOGGLE    11   /* K2 / 右触摸键：翻转蜂鸣器 */
+#define CMD_TRAFFIC_RESUME 12   /* 恢复自动红绿灯 */
 
-/* FreeRTOS 对象 */
-static QueueHandle_t  qKeyEvt;      /* 按键事件队列 */
-static QueueHandle_t  qUartByte;    /* 串口接收字节队列 */
-static SemaphoreHandle_t xPrintMutex; /* 串口发送互斥锁，防止多任务输出交错 */
+/* ---------- 共享状态 ---------- */
+typedef struct {
+    uint8_t hi, hd, ti, td;    /* 湿度整数/小数、温度整数/小数 */
+    uint8_t valid;             /* 1=数据有效 */
+} DHT_Data_t;
+
+static DHT_Data_t s_dht = {0, 0, 0, 0, 0};
+static volatile uint8_t s_traffic_en = 1;   /* 1=自动红绿灯，0=手动接管 */
+static volatile uint8_t s_led_on     = 0;
+static volatile uint8_t s_beep_on    = 0;
+
+/* ---------- FreeRTOS 对象 ---------- */
+static QueueHandle_t  g_cmdQueue;      /* 统一命令队列 */
+static QueueHandle_t  qKeyEvt;         /* 按键事件队列（ISR -> Task_KEY） */
+static QueueHandle_t  qUartByte;       /* 串口字节队列（ISR -> Task_UART） */
+static SemaphoreHandle_t xPrintMutex;  /* 串口发送互斥锁 */
+static SemaphoreHandle_t g_dataMutex;  /* DHT 数据互斥锁 */
 
 /* ---------- GPIO ---------- */
 static void GPIO_Configuration(void)
@@ -158,7 +180,7 @@ static void DHT_Mode_Input(void)
     GPIO_Init(DHT_GPIO_PORT, &g);
 }
 
-/* 读取一次 DHT11（调用方需已 taskENTER_CRITICAL）；0=成功 */
+/* 读取一次 DHT11（调用方需已进临界区）；0=成功 */
 static uint8_t DHT11_Read(uint8_t *hi, uint8_t *hd, uint8_t *ti, uint8_t *td)
 {
     uint8_t buf[5] = {0}, i, j;
@@ -172,11 +194,11 @@ static uint8_t DHT11_Read(uint8_t *hi, uint8_t *hd, uint8_t *ti, uint8_t *td)
 
     DHT_Mode_Input();
     timeout = 0;
-    while (DHT_DATA_READ() == Bit_SET) { Delay_us(1); if (++timeout > 200) return 1; }
+    while (DHT_DATA_READ() == Bit_SET)   { Delay_us(1); if (++timeout > 200) return 1; }
     timeout = 0;
     while (DHT_DATA_READ() == Bit_RESET) { Delay_us(1); if (++timeout > 200) return 2; }
     timeout = 0;
-    while (DHT_DATA_READ() == Bit_SET) { Delay_us(1); if (++timeout > 200) return 3; }
+    while (DHT_DATA_READ() == Bit_SET)   { Delay_us(1); if (++timeout > 200) return 3; }
 
     for (i = 0; i < 5; i++)
     {
@@ -198,7 +220,7 @@ static uint8_t DHT11_Read(uint8_t *hi, uint8_t *hd, uint8_t *ti, uint8_t *td)
     return 0;
 }
 
-/* ---------- 外部中断（只发队列，不做控制逻辑） ---------- */
+/* ---------- 外部中断（只发队列） ---------- */
 static void EXTI_Configuration(void)
 {
     EXTI_InitTypeDef e;
@@ -210,15 +232,14 @@ static void EXTI_Configuration(void)
     GPIO_EXTILineConfig(K2_GPIO_SOURCE, K2_PIN_SOURCE);
 
     e.EXTI_Mode    = EXTI_Mode_Interrupt;
-    e.EXTI_Trigger = EXTI_Trigger_Rising;   /* 按下为高电平 */
+    e.EXTI_Trigger = EXTI_Trigger_Rising;   /* 按下为高 */
     e.EXTI_LineCmd = ENABLE;
     e.EXTI_Line    = K1_EXTI_LINE;
     EXTI_Init(&e);
     e.EXTI_Line    = K2_EXTI_LINE;
     EXTI_Init(&e);
 
-    /* 优先级 5 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY，
-       才能在 ISR 中安全调用 xQueueSendFromISR */
+    /* 优先级 5 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY */
     n.NVIC_IRQChannelPreemptionPriority = 5;
     n.NVIC_IRQChannelSubPriority        = 0;
     n.NVIC_IRQChannelCmd                = ENABLE;
@@ -315,36 +336,56 @@ void USART1_IRQHandler(void)
     }
 }
 
-/* ---------- 子任务 1：按键 ---------- */
-static void Task_Key(void *arg)
+/* ---------- 任务 1：命令执行（唯一操作 LED/蜂鸣器的任务） ---------- */
+static void Task_CTRL(void *arg)
 {
-    uint8_t evt;
+    uint8_t cmd;
     (void)arg;
     while (1)
     {
-        if (xQueueReceive(qKeyEvt, &evt, portMAX_DELAY) == pdTRUE)
+        if (xQueueReceive(g_cmdQueue, &cmd, portMAX_DELAY) == pdTRUE)
         {
-            if (evt == K1_EVT)
+            switch (cmd)
             {
-                s_traffic_en = 0;              /* 手动接管 LED */
-                s_led_on ^= 1;
-                if (s_led_on) LED_ALL_ON();
-                else          LED_ALL_OFF();
-            }
-            else if (evt == K2_EVT)
-            {
-                s_beep_on ^= 1;
-                if (s_beep_on) BEEP_ON();
-                else           BEEP_OFF();
+                case CMD_ALL_ON:
+                    s_traffic_en = 0; s_led_on = 1; LED_ALL_ON();
+                    break;
+                case CMD_ALL_OFF:
+                    s_traffic_en = 0; s_led_on = 0; LED_ALL_OFF();
+                    break;
+                case CMD_BEEP_ON:
+                    s_beep_on = 1; BEEP_ON();
+                    break;
+                case CMD_BEEP_OFF:
+                    s_beep_on = 0; BEEP_OFF();
+                    break;
+                case CMD_ALL_STOP:
+                    s_traffic_en = 0; s_led_on = 0; s_beep_on = 0;
+                    LED_ALL_OFF(); BEEP_OFF();
+                    break;
+                case CMD_KEY1_TOGGLE:
+                    s_traffic_en = 0;                 /* 手动接管 LED */
+                    s_led_on ^= 1;
+                    if (s_led_on) LED_ALL_ON(); else LED_ALL_OFF();
+                    break;
+                case CMD_KEY2_TOGGLE:
+                    s_beep_on ^= 1;
+                    if (s_beep_on) BEEP_ON(); else BEEP_OFF();
+                    break;
+                case CMD_TRAFFIC_RESUME:
+                    s_traffic_en = 1;
+                    break;
+                default:
+                    break;
             }
         }
     }
 }
 
-/* ---------- 子任务 2：串口命令 ---------- */
+/* ---------- 任务 2：串口命令 ---------- */
 static void Task_UART(void *arg)
 {
-    uint8_t ch;
+    uint8_t ch, cmd;
     char line[48];
     (void)arg;
     while (1)
@@ -353,18 +394,11 @@ static void Task_UART(void *arg)
         {
             switch (ch)
             {
-                case '1':
-                    BEEP_ON();  s_beep_on = 1; Uart_Print("\r\n[CMD] Beep ON\r\n");
-                    break;
-                case '2':
-                    BEEP_OFF(); s_beep_on = 0; Uart_Print("\r\n[CMD] Beep OFF\r\n");
-                    break;
-                case '3':
-                    s_traffic_en = 0; LED_ALL_ON();  Uart_Print("\r\n[CMD] LED ON\r\n");
-                    break;
-                case '4':
-                    s_traffic_en = 0; LED_ALL_OFF(); Uart_Print("\r\n[CMD] LED OFF\r\n");
-                    break;
+                case '1': cmd = CMD_ALL_ON;   xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] LED ALL ON\r\n");  break;
+                case '2': cmd = CMD_ALL_OFF;  xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] LED ALL OFF\r\n"); break;
+                case '3': cmd = CMD_BEEP_ON;  xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] Beep ON\r\n");    break;
+                case '4': cmd = CMD_BEEP_OFF; xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] Beep OFF\r\n");   break;
+                case '0': cmd = CMD_ALL_STOP; xQueueSend(g_cmdQueue, &cmd, 0); Uart_Print("\r\n[CMD] ALL STOP\r\n");   break;
                 default:
                     snprintf(line, sizeof(line), "\r\n[ECHO] %c\r\n", ch);
                     Uart_Print(line);
@@ -374,25 +408,44 @@ static void Task_UART(void *arg)
     }
 }
 
-/* ---------- 子任务 3：红绿灯（500ms 精准闪烁） ---------- */
-static void Task_Traffic(void *arg)
+/* ---------- 任务 3：物理按键（事件 -> 命令） ---------- */
+static void Task_KEY(void *arg)
 {
+    uint8_t evt, cmd;
+    (void)arg;
+    while (1)
+    {
+        if (xQueueReceive(qKeyEvt, &evt, portMAX_DELAY) == pdTRUE)
+        {
+            if (evt == K1_EVT)      { cmd = CMD_KEY1_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
+            else if (evt == K2_EVT) { cmd = CMD_KEY2_TOGGLE; xQueueSend(g_cmdQueue, &cmd, 0); }
+        }
+    }
+}
+
+/* ---------- 任务 4：自动红绿灯（500ms 精准） ---------- */
+static void Task_LED(void *arg)
+{
+    static uint8_t phase = 0;
     TickType_t last = xTaskGetTickCount();
     (void)arg;
     while (1)
     {
         if (s_traffic_en)
         {
-            s_red_phase ^= 1;
-            if (s_red_phase) { LED_R_ON();  LED_G_OFF(); }
-            else             { LED_R_OFF(); LED_G_ON();  }
+            phase = (uint8_t)(phase % 3);
+            LED_ALL_OFF();
+            if (phase == 0)      LED_R_ON();
+            else if (phase == 1) LED_G_ON();
+            else                 LED_B_ON();
+            phase++;
         }
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(TRAFFIC_MS));
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(500));
     }
 }
 
-/* ---------- 子任务 4：DHT11 温湿度（2 秒上报） ---------- */
-static void Task_DHT(void *arg)
+/* ---------- 任务 5：DHT11 温湿度（2 秒） ---------- */
+static void Task_DHT11(void *arg)
 {
     TickType_t last = xTaskGetTickCount();
     uint8_t hi, hd, ti, td, ret;
@@ -400,30 +453,90 @@ static void Task_DHT(void *arg)
     (void)arg;
     while (1)
     {
-        /* DHT11 时序严格：进入临界区短暂关中断（约 20ms），
-           会屏蔽少量 SysTick，但对 500ms/2s 周期影响极小 */
+        /* DHT11 时序严格：临界区短暂关中断（约 20ms） */
         taskENTER_CRITICAL();
         ret = DHT11_Read(&hi, &hd, &ti, &td);
         taskEXIT_CRITICAL();
 
+        xSemaphoreTake(g_dataMutex, portMAX_DELAY);
         if (ret == 0)
-            snprintf(line, sizeof(line),
-                     "[DHT] Humidity=%u.%u%%RH  Temp=%u.%uC\r\n",
-                     (unsigned)hi, (unsigned)hd, (unsigned)ti, (unsigned)td);
+        {
+            s_dht.hi = hi; s_dht.hd = hd;
+            s_dht.ti = ti; s_dht.td = td;
+            s_dht.valid = 1;
+        }
+        else
+        {
+            s_dht.valid = 0;
+        }
+        xSemaphoreGive(g_dataMutex);
+
+        if (ret == 0)
+            snprintf(line, sizeof(line), "HUM:%u%%RH TEMP:%uC\r\n",
+                     (unsigned)hi, (unsigned)ti);
         else
             snprintf(line, sizeof(line), "[DHT] Read fail (code=%u)\r\n", (unsigned)ret);
         Uart_Print(line);
 
-        vTaskDelayUntil(&last, pdMS_TO_TICKS(DHT_REPORT_MS));
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(2000));
+    }
+}
+
+/* ---------- 任务 6：LCD 仪表盘 + 触摸 ---------- */
+static void Task_LCD(void *arg)
+{
+    uint16_t tx, ty;
+    uint8_t key;
+    TickType_t last = xTaskGetTickCount();
+    uint8_t last_key = 0;
+    (void)arg;
+
+    UI_Init();                 /* 静态框架只画一次 */
+
+    while (1)
+    {
+        /* 1) 局部刷新温湿度数字（每 500ms） */
+        xSemaphoreTake(g_dataMutex, portMAX_DELAY);
+        if (s_dht.valid)
+        {
+            UI_UpdateHumi(s_dht.hi, s_dht.hd);
+            UI_UpdateTemp(s_dht.ti, s_dht.td);
+        }
+        xSemaphoreGive(g_dataMutex);
+
+        /* 2) 触摸检测：按下瞬间发命令并高亮，松开恢复 */
+        if (TP_ReadXY(&tx, &ty))
+        {
+            UI_UpdateTouch(tx, ty);
+            key = UI_HitTest(tx, ty);
+            if (key != 0 && key != last_key)
+            {
+                /* 触摸键与物理键走同一条命令路径 */
+                uint8_t cmd = (key == 1) ? CMD_KEY1_TOGGLE : CMD_KEY2_TOGGLE;
+                xQueueSend(g_cmdQueue, &cmd, 0);
+                UI_DrawKey(key, 1);            /* 反色高亮 */
+                last_key = key;
+            }
+        }
+        else
+        {
+            if (last_key != 0)
+            {
+                UI_DrawKey(last_key, 0);       /* 松开恢复 */
+                last_key = 0;
+            }
+        }
+
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(100));   /* 100ms 触摸扫描周期 */
     }
 }
 
 /* 复位提示信息 */
 static const char s_reset_msg[] =
-    "\r\n[STM32] FreeRTOS ready.\r\n"
-    "Tasks: Key / UART / Traffic(500ms) / DHT11(PE6,2s)\r\n"
-    "CMD: 1=Beep ON  2=Beep OFF  3=LED ON  4=LED OFF\r\n"
-    "K1=LED toggle  K2=Beep toggle\r\n";
+    "\r\n[STM32] FreeRTOS 6 tasks ready.\r\n"
+    "Tasks: CTRL/UART/KEY/LED(500ms)/DHT11(2s)/LCD\r\n"
+    "CMD: 1=LED ON  2=LED OFF  3=Beep ON  4=Beep OFF  0=ALL STOP\r\n"
+    "K1=LED toggle  K2=Beep toggle  Touch: left=LED right=BEEP\r\n";
 
 int main(void)
 {
@@ -431,24 +544,27 @@ int main(void)
     DWT_Delay_Init();
     EXTI_Configuration();
     USART1_Configuration();
+    LCD_Init();               /* FSMC + ILI9341 初始化（调度器启动前） */
+    TP_Init();                /* XPT2046 软件 SPI 初始化 */
 
-    LED_R_ON();          /* 红绿灯起始相位：红灯亮 */
-    LED_G_OFF();
-
-    Uart_Print(s_reset_msg);   /* 调度器未启动，互斥锁为空，直接发送 */
+    Uart_Print(s_reset_msg);  /* 调度器未启动，互斥锁为空，直接发送 */
 
     /* 创建队列与互斥锁 */
-    qKeyEvt     = xQueueCreate(8,  sizeof(uint8_t));
-    qUartByte   = xQueueCreate(32, sizeof(uint8_t));
-    xPrintMutex = xSemaphoreCreateMutex();
+    g_cmdQueue   = xQueueCreate(16, sizeof(uint8_t));
+    qKeyEvt      = xQueueCreate(8,  sizeof(uint8_t));
+    qUartByte    = xQueueCreate(32, sizeof(uint8_t));
+    xPrintMutex  = xSemaphoreCreateMutex();
+    g_dataMutex  = xSemaphoreCreateMutex();
 
-    /* 创建 4 个子任务 */
-    xTaskCreate(Task_Key,     "Key",     128, NULL, 3, NULL);
-    xTaskCreate(Task_UART,    "UART",    256, NULL, 3, NULL);
-    xTaskCreate(Task_Traffic, "Traffic", 128, NULL, 2, NULL);
-    xTaskCreate(Task_DHT,     "DHT",     256, NULL, 2, NULL);
+    /* 创建 6 个子任务（优先级：CTRL 4 > UART/KEY 3 > LED/DHT11/LCD 2） */
+    xTaskCreate(Task_CTRL,  "CTRL",  128, NULL, 4, NULL);
+    xTaskCreate(Task_UART,  "UART",  256, NULL, 3, NULL);
+    xTaskCreate(Task_KEY,   "KEY",   128, NULL, 3, NULL);
+    xTaskCreate(Task_LED,   "LED",   128, NULL, 2, NULL);
+    xTaskCreate(Task_DHT11, "DHT11", 256, NULL, 2, NULL);
+    xTaskCreate(Task_LCD,   "LCD",   512, NULL, 2, NULL);
 
-    vTaskStartScheduler();   /* 启动调度器，不会返回 */
+    vTaskStartScheduler();    /* 启动调度器，不会返回 */
 
     while (1) { }
 }

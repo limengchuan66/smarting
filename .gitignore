@@ -5,6 +5,7 @@ Listing/
 # Keil project files
 *.uvopt
 *.uvprojx
+!Project/RVMDK（uv4）/iSO-STM32.uvprojx
 *.uvgui.*
 *.uvproj.saved_uv4
 *.bak
